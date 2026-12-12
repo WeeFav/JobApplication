@@ -9,6 +9,8 @@ import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from insert import insert_jobs, insert_resumes, update_job
+import linkedin
+import jobright
 import workday
 import greenhouse
 import lever
@@ -288,22 +290,27 @@ def ws_scrape_jobsite(ws):
     source = data['jobsite']
     
     try:
-        ats_provider = get_company_ats_provider(source).lower()
-        if ats_provider == 'workday':
-            jobs_res = workday.scrape(source, ws)
-        elif ats_provider == 'greenhouse':
-            jobs_res = greenhouse.scrape(source, ws)
-        elif ats_provider == 'lever':
-            jobs_res = lever.scrape(source, ws)
-        elif ats_provider == 'ashby':
-            jobs_res = ashby.scrape(source, ws)
+        if source == 'linkedin':
+            jobs = linkedin.scrape(data['numJobs'], ws)
+        elif source == 'jobright': 
+            jobs = jobright.scrape(data['numJobs'], ws) 
         else:
-            raise NotImplementedError(f"Scraping source/company '{source}' is not supported.")
-        
-        if isinstance(jobs_res, tuple):
-            jobs = jobs_res[0]
-        else:
-            jobs = jobs_res
+            ats_provider = get_company_ats_provider(source).lower()
+            if ats_provider == 'workday':
+                jobs_res = workday.scrape(source, ws)
+            elif ats_provider == 'greenhouse':
+                jobs_res = greenhouse.scrape(source, ws)
+            elif ats_provider == 'lever':
+                jobs_res = lever.scrape(source, ws)
+            elif ats_provider == 'ashby':
+                jobs_res = ashby.scrape(source, ws)
+            else:
+                raise NotImplementedError(f"Scraping source/company '{source}' is not supported.")
+            
+            if isinstance(jobs_res, tuple):
+                jobs = jobs_res[0]
+            else:
+                jobs = jobs_res
         
         ws.send(json.dumps({"type": "scrape", "action": "success"}))                
     except Exception as e:
@@ -314,7 +321,7 @@ def ws_scrape_jobsite(ws):
         return
 
     ### Insert Jobs ###
-    new_ids = insert_jobs(jobs, 'ats', ws, method='scrape')
+    new_ids = insert_jobs(jobs, source if source in ('linkedin', 'jobright') else 'ats', ws, method='scrape')
         
     ### Recommend Jobs ###
     recommend_by_job(new_ids, ws)
@@ -333,7 +340,11 @@ def ws_scrape_url(ws):
             
     ### Scrape URL ###
     try:
-        if url_site == 'workday':
+        if url_site == 'linkedin':
+            job = linkedin.scrape_from_url(url)
+        elif url_site == 'jobright':
+            job = jobright.scrape_from_url(url)
+        elif url_site == 'workday':
             job = workday.scrape_from_url(url)
         elif url_site == 'greenhouse':
             job = greenhouse.scrape_from_url(url)
