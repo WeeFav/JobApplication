@@ -15,6 +15,7 @@ import workday
 import greenhouse
 import lever
 import ashby
+import extract_job_from_url
 from recommend import recommend_by_job, recommend_by_resume
 from misc import delete_job, add_application, delete_application, system_check
 from preprocess_job import extract_source_from_url
@@ -161,7 +162,7 @@ def _scrape_single_company(company):
         
         if jobs:
             with insert_lock:
-                new_jobs_list = insert_jobs(jobs, company, method='scrape')
+                new_jobs_list = insert_jobs(jobs, 'ats', method='scrape')
             company_new_ids = [j['id'] for j in new_jobs_list if isinstance(j, dict) and 'id' in j]
             new_jobs = len(company_new_ids)
             dup_jobs = filtered_jobs_count - new_jobs
@@ -320,7 +321,7 @@ def ws_scrape_jobsite(ws):
         return
 
     ### Insert Jobs ###
-    new_ids = insert_jobs(jobs, source, ws, method='scrape')
+    new_ids = insert_jobs(jobs, source if source in ('linkedin', 'jobright') else 'ats', ws, method='scrape')
         
     ### Recommend Jobs ###
     recommend_by_job(new_ids, ws)
@@ -332,26 +333,37 @@ def ws_scrape_url(ws):
     data = json.loads(raw)
     
     url = data['url']
-    source = extract_source_from_url(url)
+    source = data.get('source', 'other')
+    url_site = extract_source_from_url(url)
     
     ws.send(json.dumps({"type": "scrape", "action": "start"}))
             
     ### Scrape URL ###
     try:
-        if source == 'linkedin':
+        if url_site == 'linkedin':
             job = linkedin.scrape_from_url(url)
-        elif source == 'jobright': 
-            job = jobright.scrape_from_url(url) 
-        elif source == 'workday':
+        elif url_site == 'jobright':
+            job = jobright.scrape_from_url(url)
+        elif url_site == 'workday':
             job = workday.scrape_from_url(url)
-        elif source == 'greenhouse':
+        elif url_site == 'greenhouse':
             job = greenhouse.scrape_from_url(url)
-        elif source == 'lever':
+        elif url_site == 'lever':
             job = lever.scrape_from_url(url)
-        elif source == 'ashby':
+        elif url_site == 'ashby':
             job = ashby.scrape_from_url(url)
         else:
-            raise NotImplementedError(f"Scraping source '{source}' is not supported.")
+            extracted = extract_job_from_url.extract_job(url)
+            raw_post_date = extracted.get("date_posted", "")
+            post_date = raw_post_date.split("T")[0] if "T" in raw_post_date else raw_post_date
+            job = {
+                "title": extracted.get("job_title", ""),
+                "company": extracted.get("company", ""),
+                "description": extracted.get("description", ""),
+                "url": extracted.get("url", url),
+                "location": extracted.get("location", ""),
+                "post_date": post_date
+            }
         
         jobs = [job]
         ws.send(json.dumps({"type": "scrape", "action": "update"}))
@@ -367,7 +379,7 @@ def ws_scrape_url(ws):
     new_ids = insert_jobs(jobs, source, ws, method='url')
     
     ### Recommend Jobs ###
-    recommend_by_job(new_ids, ws)
+    # recommend_by_job(new_ids, ws)
 
     ws.close()
 
@@ -377,7 +389,7 @@ def ws_manual_job(ws):
     data = json.loads(raw)
     
     jobs = data['newJobs']
-    source = data['type']
+    source = data.get('source', 'other')
     
     ### Insert Job ###
     new_jobs = insert_jobs(jobs, source, ws, method='manual')
