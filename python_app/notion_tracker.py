@@ -4,7 +4,9 @@ Run:  conda activate aijob && streamlit run notion_tracker.py
 Needs in .env (repo root or python_app/):  NOTION_TOKEN, NOTION_DATABASE_ID
 """
 import os
-from datetime import date
+import re
+import json
+from datetime import date, datetime, timedelta
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 import requests
@@ -121,6 +123,90 @@ def scrape(url: str) -> dict:
     return {"title": job["title"], "company": job["company"], "url": canonicalize_url(job["url"])}
 
 
+def _ld_date_posted(page_url: str):
+    """datePosted from the JobPosting JSON-LD on the public job page (same trick as lever.py/ashby.py)."""
+    html = requests.get(page_url, headers=UA, timeout=20).text
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
+        try:
+            data = json.loads(m.group(1))
+        except ValueError:
+            continue
+        for d in (data if isinstance(data, list) else [data]):
+            if isinstance(d, dict) and d.get("@type") == "JobPosting" and d.get("datePosted"):
+                return str(d["datePosted"]).split("T")[0]
+    return None
+
+
+def _relative_date(text: str):
+    """'Posted 3 Days Ago' -> (date, exact?). '30+ Days Ago' is only a lower bound."""
+    t = text.lower()
+    today = date.today()
+    if "today" in t:
+        return today, True
+    if "yesterday" in t:
+        return today - timedelta(days=1), True
+    m = re.search(r"(\d+)(\+?)\s*day", t)
+    if m:
+        return today - timedelta(days=int(m.group(1))), not m.group(2)
+    return None, False
+
+
+def find_post_date(url: str) -> dict:
+    """Return {"date": 'YYYY-MM-DD', "how": str} for lever/greenhouse/ashby/workday URLs."""
+    p = urlparse(url)
+    host = p.netloc.lower()
+    parts = [x for x in p.path.split("/") if x]
+
+    if "myworkdayjobs.com" in host or "myworkdaysite.com" in host:
+        if "job" not in parts:
+            raise ValueError("Not a Workday job URL (no /job/ segment)")
+        i = parts.index("job")
+        tag, site = host.split(".")[0], parts[i - 1]
+        api = f"{p.scheme}://{p.netloc}/wday/cxs/{tag}/{site}/job/" + "/".join(parts[i + 1:])
+        r = requests.get(api, headers={**UA, "Accept": "application/json"}, timeout=20)
+        r.raise_for_status()
+        info = r.json()["jobPostingInfo"]
+        if info.get("startDate"):
+            return {"date": info["startDate"].split("T")[0], "how": "Workday startDate field"}
+        d, exact = _relative_date(info.get("postedOn", ""))
+        if d:
+            return {"date": d.isoformat(),
+                    "how": f"Workday '{info.get('postedOn')}'" + ("" if exact else " (at most this recent: posted that long ago or earlier)")}
+        raise ValueError("Workday returned no date")
+
+    if "greenhouse.io" in host:
+        if "jobs" not in parts or parts.index("jobs") == 0:
+            raise ValueError("Unrecognized Greenhouse URL")
+        i = parts.index("jobs")
+        r = requests.get(f"https://boards-api.greenhouse.io/v1/boards/{parts[i - 1]}/jobs/{parts[i + 1]}", timeout=20)
+        r.raise_for_status()
+        d = r.json()
+        if d.get("first_published"):
+            return {"date": d["first_published"].split("T")[0], "how": "Greenhouse first_published"
+                    + (f" (last updated {d['updated_at'].split('T')[0]})" if d.get("updated_at") else "")}
+        raise ValueError("Greenhouse returned no date")
+
+    if "lever.co" in host:
+        company, job_id = parts[0], parts[1]
+        r = requests.get(f"https://api.lever.co/v0/postings/{company}/{job_id}", timeout=20)
+        r.raise_for_status()
+        ms = r.json().get("createdAt")
+        if ms:
+            return {"date": datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d"), "how": "Lever createdAt"}
+        d = _ld_date_posted(f"https://jobs.lever.co/{company}/{job_id}")
+        if d:
+            return {"date": d, "how": "Lever page datePosted"}
+        raise ValueError("Lever returned no date")
+
+    if "ashbyhq.com" in host:
+        d = _ld_date_posted(f"https://jobs.ashbyhq.com/{parts[0]}/{parts[1]}")
+        if d:
+            return {"date": d, "how": "Ashby page datePosted"}
+        raise ValueError("Ashby page has no datePosted")
+
+    raise ValueError("Only Lever, Greenhouse, Ashby and Workday URLs are supported")
+
+
 def _headers():
     return {
         "Authorization": f"Bearer {NOTION_TOKEN}",
@@ -165,32 +251,51 @@ def add_to_notion(row: dict):
 
 
 st.set_page_config(page_title="Job Tracker", page_icon="📝")
-st.title("Add job to Notion")
+st.title("Job Tracker")
+
 
 if not NOTION_TOKEN or not NOTION_DATABASE_ID:
     st.error("Set NOTION_TOKEN and NOTION_DATABASE_ID in your .env")
     st.stop()
 
-with st.form("job"):
-    url = st.text_input("Job URL")
-    source = st.selectbox("Source", SOURCES)
-    submitted = st.form_submit_button("Scrape & add")
+tab_add, tab_date = st.tabs(["Add to Notion", "Find post date"])
 
-if submitted and url.strip():
-    try:
-        with st.spinner("Scraping..."):
-            job = scrape(url.strip())
-        st.write(job)
-        with st.spinner("Adding to Notion..."):
-            page_url = add_to_notion({
-                "Title": job["title"],
-                "Company": job["company"],
-                "Application Date": date.today().isoformat(),
-                "Source": source,
-                "url": job["url"],
-            })
-        st.success("Added to Notion")
-        if page_url:
-            st.markdown(f"[Open page]({page_url})")
-    except Exception as e:
-        st.error(str(e))
+with tab_add:
+    with st.form("job"):
+        url = st.text_input("Job URL")
+        source = st.selectbox("Source", SOURCES)
+        submitted = st.form_submit_button("Scrape & add")
+
+    if submitted and url.strip():
+        try:
+            with st.spinner("Scraping..."):
+                job = scrape(url.strip())
+            st.write(job)
+            with st.spinner("Adding to Notion..."):
+                page_url = add_to_notion({
+                    "Title": job["title"],
+                    "Company": job["company"],
+                    "Application Date": date.today().isoformat(),
+                    "Source": source,
+                    "url": job["url"],
+                })
+            st.success("Added to Notion")
+            if page_url:
+                st.markdown(f"[Open page]({page_url})")
+        except Exception as e:
+            st.error(str(e))
+
+with tab_date:
+    with st.form("postdate"):
+        date_url = st.text_input("Job URL (Lever / Greenhouse / Ashby / Workday)")
+        date_submitted = st.form_submit_button("Find post date")
+
+    if date_submitted and date_url.strip():
+        try:
+            with st.spinner("Looking up..."):
+                res = find_post_date(date_url.strip())
+            days = (date.today() - date.fromisoformat(res["date"])).days
+            st.metric("Posted", res["date"], f"{days} days ago", delta_color="off")
+            st.caption(res["how"])
+        except Exception as e:
+            st.error(str(e))
